@@ -10,7 +10,22 @@ import math
 import re
 import sys
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
+
+import pefile
+
+MACHINE_TYPES = {0x14C: "x86", 0x8664: "x64", 0xAA64: "ARM64"}
+
+# Section characteristic flags
+SCN_MEM_WRITE = 0x80000000
+SCN_MEM_EXECUTE = 0x20000000
+
+# Section names left behind by common packers.
+PACKER_SECTION_NAMES = {"UPX0", "UPX1", "UPX2", ".aspack", ".adata", "MPRESS1", "MPRESS2", ".petite", ".nsp0", ".nsp1"}
+
+# Sections that normally hold compressed data (icons, images), so high entropy there is expected.
+HIGH_ENTROPY_OK = {".rsrc"}
 
 # Strings that often appear in droppers, loaders and malicious scripts.
 SUSPICIOUS_KEYWORDS = [
@@ -131,6 +146,76 @@ def find_indicators(strings):
     return suspicious, sorted(urls), sorted(ips)
 
 
+def inspect_section(section):
+    """Describe one PE section and list the reasons it looks suspicious."""
+    name = section.Name.rstrip(b"\x00").decode(errors="ignore")
+    entropy = round(section.get_entropy(), 2)
+    writable = bool(section.Characteristics & SCN_MEM_WRITE)
+    executable = bool(section.Characteristics & SCN_MEM_EXECUTE)
+
+    reasons = []
+    if entropy > 7 and name not in HIGH_ENTROPY_OK:
+        reasons.append("high entropy (packed or encrypted?)")
+    if writable and executable:
+        reasons.append("writable and executable (self-modifying code?)")
+    if section.SizeOfRawData == 0 and section.Misc_VirtualSize > 0:
+        reasons.append("empty on disk but allocated in memory (unpacked at runtime?)")
+    if name in PACKER_SECTION_NAMES:
+        reasons.append(f"known packer section name: {name}")
+
+    return {
+        "name": name,
+        "virtual_size": section.Misc_VirtualSize,
+        "raw_size": section.SizeOfRawData,
+        "entropy": entropy,
+        "writable": writable,
+        "executable": executable,
+        "suspicious_reasons": reasons,
+    }
+
+
+def analyze_pe(path):
+    """Parse PE headers and sections. Returns {"error": ...} for malformed files."""
+    try:
+        pe = pefile.PE(str(path), fast_load=True)
+    except pefile.PEFormatError as error:
+        return {"error": str(error)}
+
+    try:
+        machine_id = pe.FILE_HEADER.Machine
+        timestamp = pe.FILE_HEADER.TimeDateStamp
+        entry_point = pe.OPTIONAL_HEADER.AddressOfEntryPoint
+
+        sections = []
+        entry_section = None
+        for section in pe.sections:
+            info = inspect_section(section)
+            if entry_section is None and section.contains_rva(entry_point):
+                entry_section = info["name"]
+            sections.append(info)
+
+        warnings = []
+        if entry_section is None:
+            warnings.append("entry point is outside every section")
+        elif entry_section != ".text":
+            warnings.append(f"entry point is in '{entry_section}', not '.text'")
+        if any(s["suspicious_reasons"] for s in sections):
+            warnings.append("one or more sections look suspicious")
+
+        return {
+            "machine": MACHINE_TYPES.get(machine_id, hex(machine_id)),
+            "is_dll": pe.is_dll(),
+            # Often fake or a build hash: treat as a hint, never as proof.
+            "compile_time": datetime.fromtimestamp(timestamp, timezone.utc).isoformat(),
+            "entry_point": hex(entry_point),
+            "entry_section": entry_section,
+            "warnings": warnings,
+            "sections": sections,
+        }
+    finally:
+        pe.close()
+
+
 def analyze_file(path):
     path = Path(path)
     data = path.read_bytes()
@@ -140,7 +225,7 @@ def analyze_file(path):
     entropy = calculate_entropy(data)
     suspicious, urls, ips = find_indicators(extract_strings(data))
 
-    return {
+    report = {
         "file_name": path.name,
         "size_bytes": len(data),
         "hashes": calculate_hashes(data),
@@ -154,6 +239,9 @@ def analyze_file(path):
         "urls": urls,
         "ip_addresses": ips,
     }
+    if detected_type == "PE/EXE":
+        report["pe"] = analyze_pe(path)
+    return report
 
 
 def print_summary(report):
@@ -165,6 +253,25 @@ def print_summary(report):
     print(f"Entropy   : {report['entropy']} ({report['entropy_classification']})")
     print(f"Suspicious strings: {len(report['suspicious_strings'])}, "
           f"URLs: {len(report['urls'])}, IPs: {len(report['ip_addresses'])}")
+
+    pe = report.get("pe")
+    if not pe:
+        return
+    if "error" in pe:
+        print(f"[!] Malformed PE: {pe['error']}")
+        return
+    print(f"\nPE        : {pe['machine']} {'DLL' if pe['is_dll'] else 'EXE'}, "
+          f"entry {pe['entry_point']} in {pe['entry_section']}")
+    print(f"Compiled  : {pe['compile_time']} (unreliable)")
+    print(f"{'Section':10} {'Entropy':>7} {'Raw':>9} {'Virtual':>9}  Flags")
+    for section in pe["sections"]:
+        flags = ("W" if section["writable"] else "-") + ("X" if section["executable"] else "-")
+        print(f"{section['name']:10} {section['entropy']:>7} {section['raw_size']:>9} "
+              f"{section['virtual_size']:>9}  {flags}")
+        for reason in section["suspicious_reasons"]:
+            print(f"  [!] {reason}")
+    for warning in pe["warnings"]:
+        print(f"[!] {warning}")
 
 
 def main(argv=None):

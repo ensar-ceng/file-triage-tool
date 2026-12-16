@@ -1,1 +1,1 @@
-# No third-party dependencies: standard library only.
+pefile>=2023.2.7

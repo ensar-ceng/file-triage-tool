@@ -10,10 +10,19 @@ A small static triage script for a single file. It never executes the file; it o
 - Shannon entropy and a Low / Medium / High classification (High often means packed or encrypted)
 - Printable strings matching suspicious keywords (`powershell`, `-EncodedCommand`, `certutil`, `VirtualAlloc`, `CreateRemoteThread`, Run keys, ...)
 - URLs and IP addresses found in the strings, listed separately
+- **PE analysis** (Windows executables, via `pefile`):
+  - Architecture, EXE/DLL, entry point and the section that contains it
+  - Compile timestamp (shown as unreliable: it is often faked or replaced by a build hash)
+  - Per-section entropy, raw/virtual size and W/X flags
+  - Packing indicators: high entropy outside `.rsrc`, writable + executable sections, sections empty on disk but allocated in memory, known packer section names (UPX, ASPack, MPRESS, ...), entry point outside `.text`
 
 ## Usage
 
-Requires Python 3.10+ (standard library only).
+Requires Python 3.10+ and `pefile`:
+
+```bash
+pip install -r requirements.txt
+```
 
 ```bash
 python spy.py <file> [-o report.json]
